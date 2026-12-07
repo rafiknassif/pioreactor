@@ -49,10 +49,11 @@ afterEach(() => {
 function renderChart(overrides = {}, historicalData = { series: [], data: [] }) {
   const subscribeToTopic = jest.fn();
   const unsubscribeFromTopic = jest.fn();
-  global.fetch = jest.fn(() =>
+  // historicalData may be a function of the request URL, for charts that fetch several sources.
+  global.fetch = jest.fn((url) =>
     Promise.resolve({
       ok: true,
-      json: () => Promise.resolve(historicalData),
+      json: () => Promise.resolve(typeof historicalData === "function" ? historicalData(url) : historicalData),
     }),
   );
 
@@ -418,6 +419,40 @@ test("auxiliary signals sharing an angle stay separate and request only their ch
   jest.useRealTimers();
   await waitFor(() => expect(screen.getByText("unit1-filtered reflectance")).toBeTruthy());
   expect(screen.getByText("unit1-measured reflectance")).toBeTruthy();
+});
+
+
+test("draws an overlay source beside each unit's own series, from history and live", async () => {
+  const unitHistory = { series: ["unit1"], data: [[{ x: "2026-09-01T01:00:00Z", y: 1.01 }]] };
+  const overlayHistory = {
+    series: ["unit1-2"],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 0.97, angle: 180, signal: "normalized_reflectance" }]],
+  };
+  const { subscribeToTopic } = renderChart({
+    chartKey: "normalized_optical_density", dataSource: "od_readings_filtered",
+    topic: "growth_rate_calculating/od_filtered", payloadKey: "od_filtered",
+    overlays: [{
+      label: "TVP", data_source: "aux_od_readings", channels: [2],
+      mqtt_topic: "od_reading/aux_od2", payload_key: "od",
+    }],
+  }, (url) => (url.includes("aux_od_readings") ? overlayHistory : unitHistory));
+  await waitFor(() => expect(subscribeToTopic).toHaveBeenCalled());
+  await waitFor(() => expect(screen.getByText("unit1 (TVP)")).toBeTruthy());
+  expect(screen.getAllByText("unit1").length).toBeGreaterThan(0);
+  const overlayUrl = global.fetch.mock.calls.map(([url]) => url).find((url) => url.includes("aux_od_readings"));
+  expect(overlayUrl).toContain("channels=2");
+  const subscribed = subscribeToTopic.mock.calls.map(([topicPath]) => topicPath);
+  expect(subscribed).toContain("pioreactor/+/exp1/od_reading/aux_od2");
+
+  const callback = subscribeToTopic.mock.calls.at(-1)[1];
+  jest.useFakeTimers();
+  act(() => callback("pioreactor/unit2/exp1/od_reading/aux_od2", JSON.stringify({
+    od: 0.95, channel: "2", angle: "180", calibrated: 0, source: "turbidvision",
+    signal: "normalized_reflectance", timestamp: "2026-09-01T01:00:05Z",
+  }), { retain: false }));
+  act(() => jest.advanceTimersByTime(5000));
+  jest.useRealTimers();
+  await waitFor(() => expect(screen.getByText("unit2 (TVP)")).toBeTruthy());
 });
 
 

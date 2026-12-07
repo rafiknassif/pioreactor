@@ -731,6 +731,16 @@ class AutomationDescriptor(Struct, forbid_unknown_fields=True):
 #### Charts
 
 
+class ChartOverlay(Struct, forbid_unknown_fields=True):
+    """Extra series drawn on a chart from another source, labelled per unit, e.g. `pio (TVP)`."""
+
+    label: str
+    data_source: str  # SQL table with a time-series API route
+    payload_key: str
+    mqtt_topic: str | list[str] | None = None
+    channels: list[t.Literal[1, 2, 3, 4]] | None = None
+
+
 class ChartDescriptor(Struct, forbid_unknown_fields=True):
     chart_key: str
     data_source: str  # SQL table
@@ -744,6 +754,7 @@ class ChartDescriptor(Struct, forbid_unknown_fields=True):
     data_source_column: str | None = None  # column in sql store
     channels: list[t.Literal[1, 2, 3, 4]] | None = None  # restrict a channel-partitioned source
     partition_by_sensor: bool = False  # one series per unit and sensor/signal, not per unit
+    overlays: list[ChartOverlay] = []
     payload_key: str | None = None
     y_transformation: str | None = "(y) => y"  # default is the identity
     y_axis_domain: list[float] | None = None

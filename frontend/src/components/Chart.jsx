@@ -66,6 +66,17 @@ const splitPartitionedName = (name) => {
   return { base: match[1], suffix: match[2] };
 };
 
+// Overlay series (another source drawn on this chart) are named "<series>::<overlay label>".
+const OVERLAY_SEPARATOR = "::";
+const splitOverlayName = (name) => {
+  const index = name.indexOf(OVERLAY_SEPARATOR);
+  if (index === -1) {
+    return { base: name, overlay: null };
+  }
+  return { base: name.slice(0, index), overlay: name.slice(index + OVERLAY_SEPARATOR.length) };
+};
+const overlayStyle = { symbol: "diamond", dash: "6,3" };
+
 // Sensor identity remains readable when hues are similar or colors cannot be distinguished.
 const sensorStyles = {
   "90": { symbol: "circle", dash: undefined },
@@ -143,8 +154,11 @@ export const thinSeriesData = (data, maxPoints) => {
 };
 
 // Only sensor-partitioned series carry a "-<angle>" suffix; unit names like `pio-1` keep theirs.
-export const resolveUnitColor = (name, colorMap, isPartitionedBySensor) =>
-  colorMap?.[isPartitionedBySensor ? splitPartitionedName(name).base : name];
+// Overlay series share their unit's color and are told apart by line style.
+export const resolveUnitColor = (name, colorMap, isPartitionedBySensor) => {
+  const { base } = splitOverlayName(name);
+  return colorMap?.[isPartitionedBySensor ? splitPartitionedName(base).base : base];
+};
 
 function Chart(props) {
   const chartTheme = useChartTheme();
@@ -164,6 +178,7 @@ function Chart(props) {
     isLiveChart,
     isPartitionedBySensor,
     lookback,
+    overlays,
     payloadKey,
     relabelMap,
     scheduleHistory,
@@ -182,6 +197,18 @@ function Chart(props) {
   const topics = useMemo(() => toArray(topic), [topic]);
   // A string keeps the history request stable when a descriptor passes a fresh array each render.
   const channelsParam = channels == null ? "" : toArray(channels).join(",");
+  const overlaysKey = JSON.stringify(overlays || []);
+  const overlaySpecs = useMemo(() => JSON.parse(overlaysKey), [overlaysKey]);
+  // Live overlay messages are recognized by their topic below the experiment, e.g. "od_reading/aux_od2".
+  const overlayByTopic = useMemo(() => {
+    const byTopic = new Map();
+    for (const overlay of overlaySpecs) {
+      for (const overlayTopic of toArray(overlay.mqtt_topic || [])) {
+        byTopic.set(overlayTopic, overlay);
+      }
+    }
+    return byTopic;
+  }, [overlaySpecs]);
   const chartContainerRef = useRef(null);
   const [chartWidth, setChartWidth] = useState(600);
   const [seriesMap, setSeriesMap] = useState(EMPTY_SERIES);
@@ -193,21 +220,30 @@ function Chart(props) {
   const flushTimerRef = useRef(null);
 
   const historyRequest = useMemo(() => {
-    const queryParams = new URLSearchParams({
+    const sharedParams = {
       target_points: downSample ? DOWNSAMPLED_TARGET_POINTS : 1000000,
       lookback,
       // A changed time zero must not reuse history cached before the edit.
       started_at: experimentStartTime,
-    });
-    if (channelsParam) {
-      queryParams.set("channels", channelsParam);
-    }
-    const basePath = unit
-      ? `/api/workers/${unit}/experiments/${experimentPathSegment(experiment)}/time_series/${dataSource}`
-      : `/api/experiments/${experimentPathSegment(experiment)}/time_series/${dataSource}`;
+    };
+    const sourcePath = (source) => (unit
+      ? `/api/workers/${unit}/experiments/${experimentPathSegment(experiment)}/time_series/${source}`
+      : `/api/experiments/${experimentPathSegment(experiment)}/time_series/${source}`);
+    const queryFor = (sourceChannels) => {
+      const queryParams = new URLSearchParams(sharedParams);
+      if (sourceChannels) {
+        queryParams.set("channels", sourceChannels);
+      }
+      return queryParams;
+    };
     const columnSegment = dataSourceColumn ? `/${dataSourceColumn}` : "";
-    return { url: `${basePath}${columnSegment}?${queryParams}` };
-  }, [channelsParam, dataSource, dataSourceColumn, downSample, experiment, experimentStartTime, lookback, unit]);
+    return {
+      url: `${sourcePath(dataSource)}${columnSegment}?${queryFor(channelsParam)}`,
+      overlayUrls: overlaySpecs.map((overlay) => (
+        `${sourcePath(overlay.data_source)}?${queryFor((overlay.channels || []).join(","))}`
+      )),
+    };
+  }, [channelsParam, dataSource, dataSourceColumn, downSample, experiment, experimentStartTime, lookback, overlaySpecs, unit]);
   const rangeHistoryResult = historyResult?.request === historyRequest ? historyResult : null;
   const waitingForHistory = lookback !== 0 && !rangeHistoryResult;
   const emptyTimeRange = showEmptyTimeRangeMessage && rangeHistoryResult?.succeeded
@@ -231,17 +267,22 @@ function Chart(props) {
   // An effect event, so a new color map identity doesn't refetch history or resubscribe.
   const getUnitColor = useEffectEvent((name) => resolveUnitColor(name, unitsColorMap, isPartitionedBySensor));
 
-  const getSensorStyle = useCallback((name) => (
-    isPartitionedBySensor
+  const getSensorStyle = useCallback((name) => {
+    if (splitOverlayName(name).overlay) {
+      return overlayStyle;
+    }
+    return isPartitionedBySensor
       ? sensorStyles[splitPartitionedName(name).suffix] || sensorStyles["90"]
-      : sensorStyles["90"]
-  ), [isPartitionedBySensor]);
+      : sensorStyles["90"];
+  }, [isPartitionedBySensor]);
 
   // Splits a series' display label into a shortenable head and a tail that is always kept,
   // so names that differ only at the end (pio01, pio02) and sensor angles stay distinguishable.
   const seriesLabelParts = useCallback(
-    (name) => {
+    (fullName) => {
       const relabel = (unitName) => relabelMap?.[unitName] || unitName;
+      const { base: name, overlay } = splitOverlayName(fullName);
+      const overlayTail = overlay ? ` (${overlay})` : "";
       const { base, suffix } = isPartitionedBySensor
         ? splitPartitionedName(name)
         : { base: name, suffix: null };
@@ -252,7 +293,7 @@ function Chart(props) {
       } else if (suffix?.startsWith("ch")) {
         sensorLabel = `channel ${suffix.slice(2)}`;
       }
-      const tail = display.slice(-2) + (suffix ? `-${sensorLabel}` : "");
+      const tail = display.slice(-2) + (suffix ? `-${sensorLabel}` : "") + overlayTail;
       return { head: display.slice(0, -2), tail };
     },
     [isPartitionedBySensor, relabelMap]
@@ -321,10 +362,11 @@ function Chart(props) {
   );
 
   const shouldIncludeUnit = useCallback(
-    (seriesName) => {
+    (fullName) => {
       if (!unit) {
         return true;
       }
+      const seriesName = splitOverlayName(fullName).base;
       if (!isPartitionedBySensor) {
         return seriesName === unit;
       }
@@ -723,20 +765,24 @@ function Chart(props) {
       return;
     }
 
+    const topicParts = incomingTopic.split("/");
+    const overlay = overlayByTopic.get(topicParts.slice(3).join("/"));
+    const valueKey = overlay ? overlay.payload_key : payloadKey;
+
     let timestampMs;
     let yValue;
     let angle;
     let signal;
     try {
-      if (payloadKey) {
+      if (valueKey) {
         const payload = JSON.parse(payloadString);
         angle = payload.angle;
         signal = payload.signal;
-        if (!Object.prototype.hasOwnProperty.call(payload, payloadKey)) {
-          throw new Error(`Payload key '${payloadKey}' not found in the message.`);
+        if (!Object.prototype.hasOwnProperty.call(payload, valueKey)) {
+          throw new Error(`Payload key '${valueKey}' not found in the message.`);
         }
         timestampMs = dayjs.utc(payload.timestamp).valueOf();
-        yValue = parseFloat(payload[payloadKey]);
+        yValue = parseFloat(payload[valueKey]);
       } else {
         yValue = parseFloat(payloadString);
         timestampMs = Date.now();
@@ -749,11 +795,16 @@ function Chart(props) {
       ? Math.round(((timestampMs - experimentStartMs) / MS_PER_HOUR) * 1e3) / 1e3
       : timestampMs;
 
-    const baseUnit = incomingTopic.split("/")[1];
-    const channel = incomingTopic.split("/")[4].replace(/^(?:raw_|aux_)?od/, "");
-    const parsedUnit = isPartitionedBySensor
-      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle, signal)
-      : baseUnit;
+    const baseUnit = topicParts[1];
+    const channel = topicParts[4].replace(/^(?:raw_|aux_)?od/, "");
+    let parsedUnit;
+    if (overlay) {
+      parsedUnit = `${baseUnit}${OVERLAY_SEPARATOR}${overlay.label}`;
+    } else if (isPartitionedBySensor) {
+      parsedUnit = mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle, signal);
+    } else {
+      parsedUnit = baseUnit;
+    }
 
     if (!parsedUnit) {
       return;
@@ -845,6 +896,41 @@ function Chart(props) {
             initialSeriesMap[name].data.push({ y: item.y, x: transformX(item.x) });
           }
         }
+        // An overlay that fails to load must not hide the chart's own series.
+        const overlayResults = await Promise.all(historyRequest.overlayUrls.map(async (url) => {
+          try {
+            const overlayResponse = await fetch(url, { signal: controller.signal });
+            return overlayResponse.ok ? await overlayResponse.json() : null;
+          } catch (overlayError) {
+            if (controller.signal.aborted) {
+              throw overlayError;
+            }
+            return null;
+          }
+        }));
+        if (controller.signal.aborted) {
+          return;
+        }
+        overlayResults.forEach((overlayData, overlayIndex) => {
+          const overlay = overlaySpecs[overlayIndex];
+          if (!overlayData) {
+            return;
+          }
+          for (const [index, seriesName] of overlayData["series"].entries()) {
+            // Channel-filtered sources name series "<unit>-<channel>"; overlays are one series per unit.
+            const overlayUnit = overlay.channels ? seriesName.replace(/-[1-4]$/, "") : seriesName;
+            const name = `${overlayUnit}${OVERLAY_SEPARATOR}${overlay.label}`;
+            if (!shouldIncludeUnit(name)) {
+              continue;
+            }
+            if (!initialSeriesMap[name]) {
+              initialSeriesMap[name] = { data: [], name, color: getUnitColor(name) };
+            }
+            for (const item of overlayData["data"][index]) {
+              initialSeriesMap[name].data.push({ y: item.y, x: transformX(item.x) });
+            }
+          }
+        });
         for (const series of Object.values(initialSeriesMap)) {
           series.data.sort((a, b) => a.x - b.x);
         }
@@ -870,13 +956,13 @@ function Chart(props) {
       cancelQueued?.();
       controller.abort();
     };
-  }, [byDuration, experiment, experimentStartMs, historyRequest, lookback, mapPartitionedSeriesName, shouldIncludeUnit, scheduleHistory]);
+  }, [byDuration, experiment, experimentStartMs, historyRequest, lookback, mapPartitionedSeriesName, overlaySpecs, shouldIncludeUnit, scheduleHistory]);
 
   useEffect(() => {
     if (!client || !isLiveChart) {
       return undefined;
     }
-    const topicPaths = topics.map(
+    const topicPaths = [...topics, ...overlayByTopic.keys()].map(
       (topicName) => `pioreactor/${unit || "+"}/${experiment}/${topicName}`,
     );
     topicPaths.forEach((topicPath) => {
@@ -887,7 +973,7 @@ function Chart(props) {
         unsubscribeFromTopic(topicPath, "Chart");
       });
     };
-  }, [client, experiment, isLiveChart, subscribeToTopic, topics, unit, unsubscribeFromTopic]);
+  }, [client, experiment, isLiveChart, overlayByTopic, subscribeToTopic, topics, unit, unsubscribeFromTopic]);
 
   const exportMenuOpen = Boolean(exportAnchorEl);
   const chartStateKey = names.join("-");

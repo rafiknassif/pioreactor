@@ -141,6 +141,7 @@ function Charts(props) {
                   yTransformation={evaluateChartTransformation(chart.y_transformation)}
                   dataSourceColumn={chart.data_source_column}
                   channels={chart.channels}
+                  overlays={chart.overlays}
                   isPartitionedBySensor={Boolean(chart.partition_by_sensor) || ["raw_optical_density", 'optical_density'].includes(chart_key)}
                   isLiveChart={true}
                   byDuration={props.timeScale === "hours"}

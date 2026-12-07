@@ -216,3 +216,25 @@ def test_parse_aux_od_round_trip() -> None:
     assert (row["od_reading"], row["angle"], row["channel"], row["calibrated"]) == (12.5, 180, 1, 0)
     assert (row["source"], row["signal"]) == ("turbidvision", "measured_reflectance")
     assert decode(encode(reading), type=structs.ODReading).od == 12.5
+
+
+def test_packaged_chart_descriptors_parse_with_auxiliary_overlays() -> None:
+    from pathlib import Path
+
+    from msgspec.yaml import decode as yaml_decode
+
+    root = Path(__file__).resolve().parents[2]
+    charts = root / "packaging/shared-assets/pioreactor/ui/charts"
+    upcoming = root / "core/update_scripts/upcoming"
+    descriptors = {
+        path.name: yaml_decode(path.read_bytes(), type=structs.ChartDescriptor)
+        for path in sorted(charts.glob("*.yaml"))
+    }
+    normalized = descriptors["04_normalized_od.yaml"].overlays
+    growth = descriptors["01_implied_growth_rate.yaml"].overlays
+    assert [(o.label, o.data_source, o.channels) for o in normalized] == [("TVP", "aux_od_readings", [2])]
+    assert [(o.label, o.data_source, o.channels) for o in growth] == [("TVP", "aux_od_readings", [3])]
+    assert descriptors["11_tvp_optical_density.yaml"].title == "TVP Optical Density"
+    # The update ships the same descriptors it installs.
+    for name in ("01_implied_growth_rate.yaml", "04_normalized_od.yaml", "11_tvp_optical_density.yaml", "12_tvp_density.yaml"):
+        assert (upcoming / name).read_text() == (charts / name).read_text(), name
