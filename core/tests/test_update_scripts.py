@@ -243,7 +243,7 @@ def test_raw_od_angle_migration(tmp_path: Path) -> None:
         ),
         "bash": (
             '#!/bin/bash\ncase "$1" in '
-            "*/10_install_od_defaults.sh|*/install-local-mqtt-bridge.sh) "
+            "*/10_install_od_defaults.sh|*/20_install_aux_od_assets.sh|*/install-local-mqtt-bridge.sh) "
             'exit 0;; esac\nexec /bin/bash "$@"\n'
         ),
     }

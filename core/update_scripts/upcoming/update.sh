@@ -25,3 +25,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash "$SCRIPT_DIR/10_install_od_defaults.sh"
+
+if [ "$HOSTNAME" = "$LEADER_HOSTNAME" ]; then
+    bash "$SCRIPT_DIR/20_install_aux_od_assets.sh"
+fi
