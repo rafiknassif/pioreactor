@@ -664,12 +664,12 @@ export function getAvailableSelfTestGroupsFromDefinition(selfTestDefinition, cam
 }
 
 export function UnitSettingDisplaySubtext({ subtext, emptyMinHeight = "24px" }) {
-  if (subtext) {
+  if (subtext != null && subtext !== "") {
     return (
       <Chip
         size="small"
         sx={{ fontSize: "11px", wordBreak: "break-word", padding: "5px 0px" }}
-        label={subtext.replaceAll("_", " ")}
+        label={String(subtext).replaceAll("_", " ")}
       />
     );
   }
