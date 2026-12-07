@@ -236,5 +236,10 @@ def test_packaged_chart_descriptors_parse_with_auxiliary_overlays() -> None:
     assert [(o.label, o.data_source, o.channels) for o in growth] == [("TVP", "aux_od_readings", [3])]
     assert descriptors["11_tvp_optical_density.yaml"].title == "TVP Optical Density"
     # The update ships the same descriptors it installs.
-    for name in ("01_implied_growth_rate.yaml", "04_normalized_od.yaml", "11_tvp_optical_density.yaml", "12_tvp_density.yaml"):
+    for name in (
+        "01_implied_growth_rate.yaml",
+        "04_normalized_od.yaml",
+        "11_tvp_optical_density.yaml",
+        "12_tvp_density.yaml",
+    ):
         assert (upcoming / name).read_text() == (charts / name).read_text(), name
