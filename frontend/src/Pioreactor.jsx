@@ -2142,7 +2142,8 @@ function Charts(props) {
                   relabelMap={props.relabelMap}
                   yTransformation={evaluateChartTransformation(chart.y_transformation)}
                   dataSourceColumn={chart.data_source_column}
-                  isPartitionedBySensor={["raw_optical_density", 'optical_density'].includes(chart_key)}
+                  channels={chart.channels}
+                  isPartitionedBySensor={Boolean(chart.partition_by_sensor) || ["raw_optical_density", 'optical_density'].includes(chart_key)}
                   isLiveChart={true}
                   byDuration={props.timeScale === "hours"}
                   client={client}

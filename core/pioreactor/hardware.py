@@ -147,9 +147,21 @@ def get_adc_addresses_for_model(model_name: str, model_version: str) -> set[int]
     return addresses
 
 
+class ODAuxiliaryConfig(Struct, forbid_unknown_fields=True):
+    """A second OD device sampled alongside the primary one, for comparison logging only.
+
+    Its outputs are published on separate topics and never calibrated by Pioreactor, so
+    growth rate, automations and calibrations keep following the primary device.
+    """
+
+    driver: str
+    options: dict[str, Any] = {}
+
+
 class ODHardwareConfig(Struct, forbid_unknown_fields=True):
     driver: str = "photodiodes"
     options: dict[str, Any] = {}
+    auxiliary: ODAuxiliaryConfig | None = None
 
 
 def get_od_hardware_config(
@@ -164,6 +176,13 @@ def get_od_hardware_config(
     result = convert(data, type=ODHardwareConfig)
     if not result.driver:
         raise exc.HardwareError("OD hardware requires a driver name in od.yaml")
+    if result.auxiliary is not None:
+        if not result.auxiliary.driver:
+            raise exc.HardwareError("The auxiliary OD device requires a driver name in od.yaml")
+        if result.auxiliary.driver == "photodiodes":
+            raise exc.HardwareError("Photodiodes can only be the primary OD device in od.yaml")
+        if result.auxiliary.driver == result.driver:
+            raise exc.HardwareError("The auxiliary OD device must use a different driver than the primary")
     return result
 
 

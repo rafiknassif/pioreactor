@@ -1590,6 +1590,136 @@ class PhotodiodeODDevice(LoggerMixin):
         self.pause()
 
 
+class AuxiliaryODSampler(LoggerMixin):
+    """Poll a second OD device beside the primary one and hand each new acquisition to `on_readings`.
+
+    Auxiliary outputs are comparison data only: Pioreactor never calibrates them, and nothing
+    downstream (growth rate, automations) consumes them. A failing auxiliary device is logged
+    and skipped; it must never stop the primary device.
+    """
+
+    def __init__(
+        self,
+        device_factory: Callable[[], ODDevice],
+        driver: str,
+        interval: float,
+        on_readings: Callable[[structs.AuxODReadings], None],
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("The auxiliary OD interval must be positive.")
+        self.driver = driver
+        self.interval = interval
+        self._device_factory = device_factory
+        self._on_readings = on_readings
+        self._lock = threading.RLock()
+        self.device: ODDevice | None = None
+        self.running = False
+        self._consecutive_read_failures = 0
+        self._timer: timing.RepeatedTimer | None = None
+
+    def start(self) -> bool:
+        """Open the device if needed and begin polling. Returns False if the device is unavailable."""
+        with self._lock:
+            try:
+                if self.device is None:
+                    self.device = self._device_factory()
+                self.device.start()
+            except Exception as error:
+                self.logger.error(
+                    f"Auxiliary OD device `{self.driver}` failed to start; continuing with the primary OD device only: {error}"
+                )
+                self.logger.debug("Auxiliary OD start failure", exc_info=True)
+                self._close_device()
+                return False
+            self.running = True
+            if self._timer is None:
+                self._timer = timing.RepeatedTimer(
+                    self.interval,
+                    self.poll,
+                    job_name="od_reading",
+                    run_immediately=True,
+                    logger=self.logger,
+                ).start()
+            else:
+                self._timer.unpause()
+            return True
+
+    def pause(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.pause()
+            if self.device is not None and self.running:
+                try:
+                    self.device.pause()
+                except Exception as error:
+                    self.logger.warning(f"Auxiliary OD device `{self.driver}` failed to pause: {error}")
+            self.running = False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self.running = False
+            self._close_device()
+
+    def _close_device(self) -> None:
+        device, self.device = self.device, None
+        if device is None:
+            return
+        try:
+            device.close()
+        except Exception as error:
+            self.logger.warning(f"Auxiliary OD device `{self.driver}` failed to close cleanly: {error}")
+
+    @property
+    def outputs(self) -> Mapping[pt.PdChannel, structs.ODSignal]:
+        return self.device.outputs if self.device is not None else {}
+
+    def poll(self) -> structs.AuxODReadings | None:
+        with self._lock:
+            if self.device is None or not self.running:
+                return None
+            try:
+                device_readings = self.device.read()
+                if device_readings is None:
+                    return None
+                readings = self._to_aux_readings(device_readings, self.device.outputs)
+            except Exception as error:
+                self._consecutive_read_failures += 1
+                # Log the first failure of a streak loudly, then quietly, to keep the log readable.
+                log = self.logger.error if self._consecutive_read_failures == 1 else self.logger.debug
+                log(f"Auxiliary OD device `{self.driver}` read failed: {error}")
+                return None
+            if self._consecutive_read_failures:
+                self.logger.info(f"Auxiliary OD device `{self.driver}` recovered.")
+                self._consecutive_read_failures = 0
+        self._on_readings(readings)
+        return readings
+
+    def _to_aux_readings(
+        self,
+        device_readings: structs.ODDeviceReadings,
+        outputs: Mapping[pt.PdChannel, structs.ODSignal],
+    ) -> structs.AuxODReadings:
+        ods: dict[pt.PdChannel, structs.AuxODReading] = {}
+        for channel, value in device_readings.values.items():
+            signal = outputs.get(channel)
+            if signal is None:
+                raise ValueError(f"returned channel {channel!r}, which it did not declare as an output.")
+            ods[channel] = structs.AuxODReading(
+                timestamp=device_readings.timestamp,
+                od=value,
+                channel=channel,
+                angle=signal.angle,
+                calibrated=1 if signal.calibrated else 0,
+                source=self.driver,
+                signal=signal.name,
+            )
+        return structs.AuxODReadings(timestamp=device_readings.timestamp, ods=ods)
+
+
 class ODReader[DeviceT: ODDevice](BackgroundJob):
     """Schedule a device, calibrate its outputs and publish them through the native OD activity.
 
@@ -1616,6 +1746,18 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
     }
     ods: structs.ODReadings | None = None
     record_timer: timing.RepeatedTimer
+    auxiliary: AuxiliaryODSampler | None = None
+    aux_source: str | None = None
+    aux_ods: structs.AuxODReadings | None = None
+
+    auxiliary_settings: dict[str, pt.PublishableSetting] = {
+        "aux_source": {"datatype": "string", "settable": False},
+        "aux_ods": {"datatype": "AuxODReadings", "settable": False},
+        "aux_od1": {"datatype": "AuxODReading", "settable": False, "retain": False},
+        "aux_od2": {"datatype": "AuxODReading", "settable": False, "retain": False},
+        "aux_od3": {"datatype": "AuxODReading", "settable": False, "retain": False},
+        "aux_od4": {"datatype": "AuxODReading", "settable": False, "retain": False},
+    }
 
     _pre_read: list[Callable] = []
     _post_read: list[Callable] = []
@@ -1648,6 +1790,29 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
 
     def initialize_device(self) -> None:
         raise NotImplementedError
+
+    def attach_auxiliary(self, device_factory: Callable[[], ODDevice], driver: str, interval: float) -> None:
+        """Sample a second OD device beside the primary one, publishing it on aux_od* topics."""
+        if self.auxiliary is not None:
+            raise ValueError("An auxiliary OD device is already attached.")
+        self.aux_source = driver
+        self.aux_ods = None
+        for channel in ("1", "2", "3", "4"):
+            setattr(self, f"aux_od{channel}", None)
+        for name, settings in self.auxiliary_settings.items():
+            self.add_to_published_settings(name, settings)
+        self.auxiliary = AuxiliaryODSampler(device_factory, driver, interval, self._publish_auxiliary)
+        self.auxiliary.add_external_logger(self.logger)
+        if self.state != self.SLEEPING:
+            self.auxiliary.start()
+        self.logger.info(f"Sampling auxiliary OD device `{driver}` every {interval} s alongside `{self.source}`.")
+
+    def _publish_auxiliary(self, readings: structs.AuxODReadings) -> None:
+        if self.state in (self.DISCONNECTED, self.LOST):
+            return
+        for channel, observation in readings.ods.items():
+            setattr(self, f"aux_od{channel}", observation)
+        self.aux_ods = readings
 
     def hydrate_calibrations(self, calibration: CalibrationChoice) -> None:
         outputs = self.device.outputs
@@ -1762,6 +1927,8 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         with self._lock:
             if self.device is not None:
                 self.device.pause()
+        if self.auxiliary is not None:
+            self.auxiliary.pause()
 
     def on_sleeping_to_ready(self) -> None:
         with self._lock:
@@ -1769,8 +1936,12 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
                 self.device.start()
         if hasattr(self, "record_timer"):
             self.record_timer.unpause()
+        if self.auxiliary is not None:
+            self.auxiliary.start()
 
     def on_disconnected(self) -> None:
+        if self.auxiliary is not None:
+            self.auxiliary.close()
         if hasattr(self, "record_timer"):
             self.record_timer.cancel()
         device = getattr(self, "device", None)
@@ -1939,8 +2110,9 @@ def start_od_reading(
     unit = unit or whoami.get_unit_name()
     experiment = experiment or whoami.get_assigned_experiment_name(unit)
     od_hardware = hardware.get_od_hardware_config()
+    reader: ODReader
     if od_hardware.driver == "photodiodes":
-        return start_photodiode_od_reading(
+        reader = start_photodiode_od_reading(
             dict(config.items("od_config.photodiode_channel")),
             interval=interval,
             unit=unit,
@@ -1952,8 +2124,34 @@ def start_od_reading(
                 else 0.0
             ),
         )
+    else:
+        reader = start_external_od_reading(interval=interval, unit=unit, experiment=experiment)
 
-    return start_external_od_reading(interval=interval, unit=unit, experiment=experiment)
+    # Manual sampling (interval=None) is for snapshots and protocols, which only want the primary device.
+    if od_hardware.auxiliary is not None and interval is not None:
+        attach_auxiliary_od_device(reader, od_hardware.auxiliary, interval)
+    return reader
+
+
+def attach_auxiliary_od_device(
+    reader: ODReader, auxiliary: hardware.ODAuxiliaryConfig, primary_interval: float
+) -> None:
+    aux_interval = config.getfloat(
+        "od_reading.config", "auxiliary_seconds_between_readings", fallback=primary_interval
+    )
+    try:
+        reader.attach_auxiliary(
+            lambda: create_od_device(
+                hardware.ODHardwareConfig(driver=auxiliary.driver, options=auxiliary.options),
+                reader.logger,
+            ),
+            driver=auxiliary.driver,
+            interval=aux_interval,
+        )
+    except Exception as error:
+        reader.logger.error(
+            f"Unable to attach auxiliary OD device `{auxiliary.driver}`; continuing with `{reader.source}` only: {error}"
+        )
 
 
 def start_external_od_reading(

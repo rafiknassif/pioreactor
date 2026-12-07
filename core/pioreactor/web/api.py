@@ -126,8 +126,10 @@ TimeSeriesDataSource = t.Literal[
     "od_readings",
     "od_readings_fused",
     "raw_od_readings",
+    "aux_od_readings",
 ]
 TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
+    "aux_od_readings": ("od_reading", 7, True),
     "growth_rates": ("rate", 5, False),
     "temperature_readings": ("temperature_c", 2, False),
     "od_readings_filtered": ("normalized_od_reading", 7, False),
@@ -176,8 +178,12 @@ def query_time_series_from_database(
     lookback_hours: float,
     target_points: int,
     pioreactor_unit: str | None,
+    channels: t.Sequence[int] | None = None,
 ) -> bytes:
-    """Return temporally even chart data using each source's composite time-series index."""
+    """Return temporally even chart data using each source's composite time-series index.
+
+    `channels` restricts channel-partitioned sources to those channels.
+    """
     value_column, rounding_digits, partition_by_channel = TIME_SERIES_SOURCE_CONFIG[data_source]
     index = f"{data_source}_ix"
     end = current_utc_datetime()
@@ -216,7 +222,8 @@ def query_time_series_from_database(
 
     series: list[tuple[str, int | None]]
     if partition_by_channel:
-        series = [(unit, channel) for unit in units for channel in (1, 2, 3, 4)]
+        selected_channels = [c for c in (1, 2, 3, 4) if channels is None or c in channels]
+        series = [(unit, channel) for unit in units for channel in selected_channels]
     else:
         series = [(unit, None) for unit in units]
 
@@ -225,6 +232,9 @@ def query_time_series_from_database(
 
     # Geometry comes from the observation, never the unit's current configuration.
     geometry_column = ", t.angle" if partition_by_channel else ""
+    if data_source == "aux_od_readings":
+        # Auxiliary outputs can share an angle, so charts label them by signal name.
+        geometry_column += ", t.signal"
 
     # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
@@ -1558,6 +1568,25 @@ def parse_time_series_query_parameters() -> tuple[float, int]:
     return lookback, target_points
 
 
+def parse_time_series_channels_parameter() -> list[int] | None:
+    """Optional comma-separated `channels` filter, e.g. `channels=1,2`."""
+    raw = request.args.get("channels")
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        channels = [int(c) for c in raw.split(",")]
+    except ValueError:
+        channels = []
+    if not channels or any(c not in (1, 2, 3, 4) for c in channels):
+        abort_with(
+            400,
+            "Invalid channels",
+            cause="channels must be a comma-separated list of 1, 2, 3 or 4.",
+            remediation="Provide channels like `channels=1,2`.",
+        )
+    return channels
+
+
 def get_levels_for_min_level(min_level: str) -> tuple[str, ...]:
     normalized_level = min_level.upper()
     if normalized_level not in LOG_LEVELS_BY_THRESHOLD:
@@ -1877,6 +1906,22 @@ def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
     return time_series_response(raw_od_readings)
 
 
+@api_bp.route("/experiments/<experiment>/time_series/aux_od_readings", methods=["GET"])
+def get_aux_od_readings(experiment: str) -> ResponseReturnValue:
+    """Gets auxiliary OD device readings for all units"""
+    lookback, target_points = parse_time_series_query_parameters()
+
+    aux_od_readings = query_time_series_from_database(
+        experiment,
+        data_source="aux_od_readings",
+        lookback_hours=lookback,
+        target_points=target_points,
+        pioreactor_unit=None,
+        channels=parse_time_series_channels_parameter(),
+    )
+    return time_series_response(aux_od_readings)
+
+
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])
 def get_fallback_time_series(experiment: str, data_source: str, column: str) -> ResponseReturnValue:
     lookback, target_points = parse_time_series_query_parameters()
@@ -2024,6 +2069,24 @@ def get_od_raw_readings_per_unit(pioreactor_unit: str, experiment: str) -> Respo
         pioreactor_unit=pioreactor_unit,
     )
     return time_series_response(raw_od_readings)
+
+
+@api_bp.route(
+    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/aux_od_readings",
+    methods=["GET"],
+)
+def get_aux_od_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
+    lookback, target_points = parse_time_series_query_parameters()
+
+    aux_od_readings = query_time_series_from_database(
+        experiment,
+        data_source="aux_od_readings",
+        lookback_hours=lookback,
+        target_points=target_points,
+        pioreactor_unit=pioreactor_unit,
+        channels=parse_time_series_channels_parameter(),
+    )
+    return time_series_response(aux_od_readings)
 
 
 @api_bp.route(

@@ -40,7 +40,9 @@ import { Box } from "@mui/material";
 // Activate the UTC plugin
 dayjs.extend(utc);
 
-const sensorRe = /^(.*)-((?:ch)?\d+)$/;
+// Suffixes: an angle ("90"), a channel without known angle ("ch2"), or a named signal ("sig_density").
+const sensorRe = /^(.*)-((?:ch)?\d+|sig_\w+)$/;
+const SIGNAL_SUFFIX_PREFIX = "sig_";
 const MS_PER_HOUR = 60 * 60 * 1000;
 const DOWNSAMPLED_TARGET_POINTS = 1400;
 const EMPTY_SERIES = {};
@@ -149,6 +151,7 @@ function Chart(props) {
   const {
     allowZoom,
     byDuration,
+    channels,
     chartKey,
     client,
     dataSource,
@@ -177,6 +180,8 @@ function Chart(props) {
   } = props;
 
   const topics = useMemo(() => toArray(topic), [topic]);
+  // A string keeps the history request stable when a descriptor passes a fresh array each render.
+  const channelsParam = channels == null ? "" : toArray(channels).join(",");
   const chartContainerRef = useRef(null);
   const [chartWidth, setChartWidth] = useState(600);
   const [seriesMap, setSeriesMap] = useState(EMPTY_SERIES);
@@ -194,12 +199,15 @@ function Chart(props) {
       // A changed time zero must not reuse history cached before the edit.
       started_at: experimentStartTime,
     });
+    if (channelsParam) {
+      queryParams.set("channels", channelsParam);
+    }
     const basePath = unit
       ? `/api/workers/${unit}/experiments/${experimentPathSegment(experiment)}/time_series/${dataSource}`
       : `/api/experiments/${experimentPathSegment(experiment)}/time_series/${dataSource}`;
     const columnSegment = dataSourceColumn ? `/${dataSourceColumn}` : "";
     return { url: `${basePath}${columnSegment}?${queryParams}` };
-  }, [dataSource, dataSourceColumn, downSample, experiment, experimentStartTime, lookback, unit]);
+  }, [channelsParam, dataSource, dataSourceColumn, downSample, experiment, experimentStartTime, lookback, unit]);
   const rangeHistoryResult = historyResult?.request === historyRequest ? historyResult : null;
   const waitingForHistory = lookback !== 0 && !rangeHistoryResult;
   const emptyTimeRange = showEmptyTimeRangeMessage && rangeHistoryResult?.succeeded
@@ -238,7 +246,12 @@ function Chart(props) {
         ? splitPartitionedName(name)
         : { base: name, suffix: null };
       const display = suffix ? relabel(base) : relabel(name);
-      const sensorLabel = suffix?.startsWith("ch") ? `channel ${suffix.slice(2)}` : `${suffix}°`;
+      let sensorLabel = `${suffix}°`;
+      if (suffix?.startsWith(SIGNAL_SUFFIX_PREFIX)) {
+        sensorLabel = suffix.slice(SIGNAL_SUFFIX_PREFIX.length).replaceAll("_", " ");
+      } else if (suffix?.startsWith("ch")) {
+        sensorLabel = `channel ${suffix.slice(2)}`;
+      }
       const tail = display.slice(-2) + (suffix ? `-${sensorLabel}` : "");
       return { head: display.slice(0, -2), tail };
     },
@@ -290,13 +303,17 @@ function Chart(props) {
   );
 
   const mapPartitionedSeriesName = useCallback(
-    (seriesName, angle) => {
+    (seriesName, angle, signal) => {
       if (!isPartitionedBySensor) {
         return seriesName;
       }
       const { base, suffix } = splitPartitionedName(seriesName);
       if (!suffix) {
         return seriesName;
+      }
+      // Named signals (auxiliary OD devices) can share an angle, so the name identifies the series.
+      if (signal) {
+        return `${base}-${SIGNAL_SUFFIX_PREFIX}${signal}`;
       }
       return angle == null ? `${base}-ch${suffix}` : `${base}-${angle}`;
     },
@@ -709,10 +726,12 @@ function Chart(props) {
     let timestampMs;
     let yValue;
     let angle;
+    let signal;
     try {
       if (payloadKey) {
         const payload = JSON.parse(payloadString);
         angle = payload.angle;
+        signal = payload.signal;
         if (!Object.prototype.hasOwnProperty.call(payload, payloadKey)) {
           throw new Error(`Payload key '${payloadKey}' not found in the message.`);
         }
@@ -731,12 +750,9 @@ function Chart(props) {
       : timestampMs;
 
     const baseUnit = incomingTopic.split("/")[1];
-    const channel = incomingTopic
-      .split("/")[4]
-      .replace("raw_od", "")
-      .replace("od", "");
+    const channel = incomingTopic.split("/")[4].replace(/^(?:raw_|aux_)?od/, "");
     const parsedUnit = isPartitionedBySensor
-      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle)
+      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle, signal)
       : baseUnit;
 
     if (!parsedUnit) {
@@ -819,7 +835,7 @@ function Chart(props) {
         const initialSeriesMap = {};
         for (const [index, unitName] of data["series"].entries()) {
           for (const item of data["data"][index]) {
-            const name = mapPartitionedSeriesName(unitName, item.angle);
+            const name = mapPartitionedSeriesName(unitName, item.angle, item.signal);
             if (!shouldIncludeUnit(name)) {
               continue;
             }

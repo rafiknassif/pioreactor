@@ -394,6 +394,33 @@ test.each([false, true].flatMap((historical) => [0, 45, 90, 135, 180].map((angle
 });
 
 
+test("auxiliary signals sharing an angle stay separate and request only their channels", async () => {
+  const { subscribeToTopic } = renderChart({
+    chartKey: "aux_od_reflectance", dataSource: "aux_od_readings",
+    topic: ["od_reading/aux_od1", "od_reading/aux_od2"], channels: [1, 2],
+    payloadKey: "od", isPartitionedBySensor: true,
+  }, {
+    series: ["unit1-1"],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 12.5, angle: 180, signal: "measured_reflectance" }]],
+  });
+  await waitFor(() => expect(subscribeToTopic).toHaveBeenCalled());
+  expect(global.fetch.mock.calls[0][0]).toContain("/time_series/aux_od_readings?");
+  expect(global.fetch.mock.calls[0][0]).toContain("channels=1%2C2");
+  await waitFor(() => expect(screen.getByText("unit1-measured reflectance")).toBeTruthy());
+
+  const callback = subscribeToTopic.mock.calls.at(-1)[1];
+  jest.useFakeTimers();
+  act(() => callback("pioreactor/unit1/exp1/od_reading/aux_od2", JSON.stringify({
+    calibrated: 0, od: 0.97, angle: "180", signal: "filtered_reflectance",
+    source: "turbidvision", timestamp: "2026-09-01T01:00:05Z",
+  }), { retain: false }));
+  act(() => jest.advanceTimersByTime(5000));
+  jest.useRealTimers();
+  await waitFor(() => expect(screen.getByText("unit1-filtered reflectance")).toBeTruthy());
+  expect(screen.getByText("unit1-measured reflectance")).toBeTruthy();
+});
+
+
 test("keeps historical geometry changes and mixed units separate", async () => {
   renderChart({
     chartKey: "optical_density", dataSource: "od_readings", topic: "od_reading/od1",

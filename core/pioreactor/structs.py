@@ -224,6 +224,21 @@ class ODReading(JSONPrintedStruct):
     calibrated: t.Literal[0, 1]
 
 
+class AuxODReading(ODReading):
+    """An observation from the auxiliary OD device, which Pioreactor never calibrates.
+
+    `source` is the driver and `signal` the output's name, since several outputs can share an angle.
+    """
+
+    source: str
+    signal: str
+
+
+class AuxODReadings(JSONPrintedStruct):
+    timestamp: t.Annotated[datetime, Meta(tz=True)]
+    ods: dict[pt.PdChannel, AuxODReading]
+
+
 class ODReadings(JSONPrintedStruct):
     timestamp: t.Annotated[datetime, Meta(tz=True)]
     ods: dict[pt.PdChannel, ODReading]
@@ -727,6 +742,8 @@ class ChartDescriptor(Struct, forbid_unknown_fields=True):
     mqtt_topic: str | list[str] | None = None  # leave empty for no live updates from mqtt
     lookback: int | str | float = 100_000
     data_source_column: str | None = None  # column in sql store
+    channels: list[t.Literal[1, 2, 3, 4]] | None = None  # restrict a channel-partitioned source
+    partition_by_sensor: bool = False  # one series per unit and sensor/signal, not per unit
     payload_key: str | None = None
     y_transformation: str | None = "(y) => y"  # default is the identity
     y_axis_domain: list[float] | None = None
