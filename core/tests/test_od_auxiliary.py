@@ -178,8 +178,17 @@ def test_photodiode_primary_with_auxiliary(
         assert job.aux_ods is not None and job.aux_ods.ods["1"].signal == "measured_reflectance"
 
 
-def test_protocol_entry_points_never_attach_auxiliary(devices: tuple[MagicMock, MagicMock]) -> None:
+def test_protocol_entry_points_never_attach_auxiliary(
+    devices: tuple[MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, aux = devices
+    monkeypatch.setattr(
+        hardware,
+        "get_od_hardware_config",
+        lambda *args: hardware.ODHardwareConfig(
+            driver="photodiodes", auxiliary=hardware.ODAuxiliaryConfig(driver="test_aux")
+        ),
+    )
     with start_photodiode_od_reading(
         dict(config.items("od_config.photodiode_channel")),
         interval=None,

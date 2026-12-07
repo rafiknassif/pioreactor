@@ -1805,7 +1805,9 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         self.auxiliary.add_external_logger(self.logger)
         if self.state != self.SLEEPING:
             self.auxiliary.start()
-        self.logger.info(f"Sampling auxiliary OD device `{driver}` every {interval} s alongside `{self.source}`.")
+        self.logger.info(
+            f"Sampling auxiliary OD device `{driver}` every {interval} s alongside `{self.source}`."
+        )
 
     def _publish_auxiliary(self, readings: structs.AuxODReadings) -> None:
         if self.state in (self.DISCONNECTED, self.LOST):

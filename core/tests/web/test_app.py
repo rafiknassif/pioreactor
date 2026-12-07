@@ -4703,6 +4703,50 @@ def test_backscatter_history_preserves_small_values_and_geometry(
     assert result["data"][index][0]["angle"] == 0
 
 
+@pytest.mark.parametrize("unit_scoped", [False, True])
+def test_aux_od_history_filters_channels_and_names_signals(
+    client: FlaskClient, monkeypatch: MonkeyPatch, unit_scoped: bool
+) -> None:
+    from pioreactor.web.app import modify_app_db
+
+    monkeypatch.setattr("pioreactor.web.api.current_utc_datetime", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    experiment = "aux-history"
+    modify_app_db(
+        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
+        (experiment, "2025-12-31T12:00:00.000Z", ""),
+    )
+    for channel, signal, calibrated in ((1, "measured_reflectance", 0), (3, "density", 1)):
+        modify_app_db(
+            "INSERT INTO aux_od_readings (experiment,pioreactor_unit,timestamp,od_reading,angle,channel,calibrated,source,signal) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                experiment,
+                "unit-a",
+                "2025-12-31T13:00:00.000Z",
+                float(channel),
+                180,
+                channel,
+                calibrated,
+                "probe",
+                signal,
+            ),
+        )
+    prefix = "/api/workers/unit-a" if unit_scoped else "/api"
+    base = f"{prefix}/experiments/{experiment}/time_series/aux_od_readings?lookback=20"
+
+    everything = client.get(base).get_json()
+    assert everything["series"] == ["unit-a-1", "unit-a-3"]
+
+    response = client.get(f"{base}&channels=3")
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["series"] == ["unit-a-3"]
+    assert result["data"][0][0]["signal"] == "density"
+    assert result["data"][0][0]["angle"] == 180
+
+    assert client.get(f"{base}&channels=5").status_code == 400
+    assert client.get(f"{base}&channels=one").status_code == 400
+
+
 @pytest.mark.parametrize("target_points", [1, 3, 10])
 @pytest.mark.parametrize("source", ["od_readings", "raw_od_readings"])
 def test_history_uses_each_observations_geometry(

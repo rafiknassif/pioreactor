@@ -99,6 +99,8 @@ class PublishableSetting(t.TypedDict, total=False):
             "ODReadings",
             "ODReading",
             "RawODReading",
+            "AuxODReadings",
+            "AuxODReading",
         ]
     ]
     unit: t.NotRequired[str]
