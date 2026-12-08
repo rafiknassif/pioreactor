@@ -80,6 +80,7 @@ import random
 import threading
 import types
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Sequence
 from statistics import fmean
 from time import monotonic
@@ -104,6 +105,7 @@ from pioreactor.background_jobs.base import LoggerMixin
 from pioreactor.config import config
 from pioreactor.logging import create_logger
 from pioreactor.od_devices import create_od_device
+from pioreactor.od_devices import detect_auxiliary_od_device
 from pioreactor.od_devices import od_calibration_device
 from pioreactor.od_devices import ODDevice
 from pioreactor.od_devices import PHOTODIODE_DRIVER
@@ -1604,17 +1606,22 @@ class AuxiliaryODSampler(LoggerMixin):
         driver: str,
         interval: float,
         on_readings: Callable[[structs.AuxODReadings], None],
+        unit: str | None = None,
+        experiment: str | None = None,
     ) -> None:
         super().__init__()
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("The auxiliary OD interval must be positive.")
         self.driver = driver
         self.interval = interval
+        self.unit = unit
+        self.experiment = experiment
         self._device_factory = device_factory
         self._on_readings = on_readings
         self._lock = threading.RLock()
         self.device: ODDevice | None = None
         self.running = False
+        self.normalizing = False
         self._consecutive_read_failures = 0
         self._timer: timing.RepeatedTimer | None = None
 
@@ -1624,6 +1631,8 @@ class AuxiliaryODSampler(LoggerMixin):
             try:
                 if self.device is None:
                     self.device = self._device_factory()
+                    if self.unit is not None and self.experiment is not None:
+                        self._call_optional("set_context", self.unit, self.experiment, isolate=False)
                 self.device.start()
             except Exception as error:
                 self.logger.error(
@@ -1633,6 +1642,8 @@ class AuxiliaryODSampler(LoggerMixin):
                 self._close_device()
                 return False
             self.running = True
+            if self.normalizing:
+                self._call_optional("begin_normalization")
             if self._timer is None:
                 self._timer = timing.RepeatedTimer(
                     self.interval,
@@ -1672,6 +1683,61 @@ class AuxiliaryODSampler(LoggerMixin):
             device.close()
         except Exception as error:
             self.logger.warning(f"Auxiliary OD device `{self.driver}` failed to close cleanly: {error}")
+
+    def _call_optional(self, hook: str, *args: object, isolate: bool = True) -> tuple[bool, object]:
+        """Call an optional device hook. Returns (whether it ran without error, its result)."""
+        method = getattr(self.device, hook, None)
+        if method is None:
+            return False, None
+        if not isolate:
+            return True, method(*args)
+        try:
+            return True, method(*args)
+        except Exception as error:
+            self.logger.warning(f"Auxiliary OD device `{self.driver}` failed in `{hook}`: {error}")
+            self.logger.debug(f"Auxiliary OD `{hook}` failure", exc_info=True)
+            return False, None
+
+    def begin_normalization(self) -> None:
+        """Follow the growth-rate job starting. Re-applied after every restart of the device."""
+        with self._lock:
+            self.normalizing = True
+            if self.device is not None and self.running:
+                self._call_optional("begin_normalization")
+
+    def end_normalization(self) -> None:
+        with self._lock:
+            if not self.normalizing:
+                return
+            self.normalizing = False
+            if self.device is not None and self.running:
+                self._call_optional("end_normalization")
+
+    def clear_normalization(self) -> None:
+        with self._lock:
+            if self.device is not None and self.running:
+                self._call_optional("clear_normalization")
+
+    def actions(self) -> dict[str, str]:
+        with self._lock:
+            ok, result = self._call_optional("actions")
+            if not ok or not isinstance(result, Mapping):
+                return {}
+            return {str(name): str(label) for name, label in result.items()}
+
+    def run_action(self, name: str) -> tuple[bool, str]:
+        """Run one of the device's actions. Returns (success, message)."""
+        with self._lock:
+            if self.device is None or not self.running:
+                return False, "the auxiliary OD device is not running"
+            if name not in self.actions():
+                return False, f"unknown action {name!r}"
+            try:
+                result = self.device.run_action(name)  # type: ignore[attr-defined]
+            except Exception as error:
+                self.logger.debug(f"Auxiliary OD action `{name}` failure", exc_info=True)
+                return False, str(error)
+            return True, "" if result is None else str(result)
 
     @property
     def outputs(self) -> Mapping[pt.PdChannel, structs.ODSignal]:
@@ -1757,6 +1823,8 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         "aux_od2": {"datatype": "AuxODReading", "settable": False, "retain": False},
         "aux_od3": {"datatype": "AuxODReading", "settable": False, "retain": False},
         "aux_od4": {"datatype": "AuxODReading", "settable": False, "retain": False},
+        "aux_actions": {"datatype": "json", "settable": False},
+        "aux_action_result": {"datatype": "json", "settable": False, "retain": False},
     }
 
     _pre_read: list[Callable] = []
@@ -1797,17 +1865,85 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
             raise ValueError("An auxiliary OD device is already attached.")
         self.aux_source = driver
         self.aux_ods = None
+        self.aux_actions: dict[str, str] = {}
+        self.aux_action_result: dict[str, object] | None = None
         for channel in ("1", "2", "3", "4"):
             setattr(self, f"aux_od{channel}", None)
         for name, settings in self.auxiliary_settings.items():
             self.add_to_published_settings(name, settings)
-        self.auxiliary = AuxiliaryODSampler(device_factory, driver, interval, self._publish_auxiliary)
+        self.auxiliary = AuxiliaryODSampler(
+            device_factory,
+            driver,
+            interval,
+            self._publish_auxiliary,
+            unit=self.unit,
+            experiment=self.experiment,
+        )
         self.auxiliary.add_external_logger(self.logger)
+        # Hooks can block on the device, so they run in order on one worker, off the MQTT thread.
+        self._aux_hook_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aux_od_hooks")
         if self.state != self.SLEEPING:
             self.auxiliary.start()
+        self.aux_actions = self.auxiliary.actions()
+        prefix = f"pioreactor/{self.unit}/{self.experiment}"
+        self.subscribe_and_callback(
+            self._on_growth_rate_state, f"{prefix}/growth_rate_calculating/$state", allow_retained=True
+        )
+        self.subscribe_and_callback(
+            self._on_growth_rate_cache_cleared,
+            f"{prefix}/events/growth_rate_cache_cleared",
+            allow_retained=False,
+        )
+        self.subscribe_and_callback(
+            self._on_aux_action_command, f"{prefix}/{self.job_name}/commands/aux_action", allow_retained=False
+        )
         self.logger.info(
             f"Sampling auxiliary OD device `{driver}` every {interval} s alongside `{self.source}`."
         )
+
+    def _submit_aux_hook(self, fn: Callable[[], None]) -> None:
+        try:
+            self._aux_hook_executor.submit(fn)
+        except RuntimeError:
+            # The executor shuts down when the job disconnects.
+            pass
+
+    def _on_growth_rate_state(self, message: pt.MQTTMessage) -> None:
+        auxiliary = self.auxiliary
+        if auxiliary is None:
+            return
+        state = message.payload.decode(errors="replace") if message.payload else ""
+        if state == self.READY:
+            self._submit_aux_hook(auxiliary.begin_normalization)
+        elif state in (self.DISCONNECTED, self.LOST, ""):
+            self._submit_aux_hook(auxiliary.end_normalization)
+
+    def _on_growth_rate_cache_cleared(self, message: pt.MQTTMessage) -> None:
+        auxiliary = self.auxiliary
+        if auxiliary is not None:
+            self._submit_aux_hook(auxiliary.clear_normalization)
+
+    def _on_aux_action_command(self, message: pt.MQTTMessage) -> None:
+        auxiliary = self.auxiliary
+        if auxiliary is None:
+            return
+        name = message.payload.decode(errors="replace").strip() if message.payload else ""
+
+        def run() -> None:
+            ok, detail = auxiliary.run_action(name)
+            label = self.aux_actions.get(name, name)
+            if ok:
+                self.logger.info(f"Auxiliary OD device `{auxiliary.driver}`: {label} done. {detail}".strip())
+            else:
+                self.logger.error(f"Auxiliary OD device `{auxiliary.driver}`: {label} failed: {detail}")
+            self.aux_action_result = {
+                "action": name,
+                "ok": ok,
+                "message": detail,
+                "timestamp": timing.current_utc_timestamp(),
+            }
+
+        self._submit_aux_hook(run)
 
     def _publish_auxiliary(self, readings: structs.AuxODReadings) -> None:
         if self.state in (self.DISCONNECTED, self.LOST):
@@ -1940,9 +2076,11 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
             self.record_timer.unpause()
         if self.auxiliary is not None:
             self.auxiliary.start()
+            self.aux_actions = self.auxiliary.actions()
 
     def on_disconnected(self) -> None:
         if self.auxiliary is not None:
+            self._aux_hook_executor.shutdown(wait=True, cancel_futures=True)
             self.auxiliary.close()
         if hasattr(self, "record_timer"):
             self.record_timer.cancel()
@@ -2130,8 +2268,16 @@ def start_od_reading(
         reader = start_external_od_reading(interval=interval, unit=unit, experiment=experiment)
 
     # Manual sampling (interval=None) is for snapshots and protocols, which only want the primary device.
-    if od_hardware.auxiliary is not None and interval is not None:
-        attach_auxiliary_od_device(reader, od_hardware.auxiliary, interval)
+    if interval is None or od_hardware.auxiliary == "none":
+        return reader
+    auxiliary = od_hardware.auxiliary
+    if auxiliary is None:
+        detected = detect_auxiliary_od_device(od_hardware.driver, reader.logger)
+        if detected is None:
+            return reader
+        reader.logger.info(f"Auxiliary OD device `{detected}` detected and attached.")
+        auxiliary = hardware.ODAuxiliaryConfig(driver=detected)
+    attach_auxiliary_od_device(reader, auxiliary, interval)
     return reader
 
 

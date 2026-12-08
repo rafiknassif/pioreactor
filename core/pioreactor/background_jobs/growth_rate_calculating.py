@@ -59,6 +59,7 @@ from pioreactor import types as pt
 from pioreactor import whoami
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
+from pioreactor.pubsub import publish
 from pioreactor.utils import local_persistent_storage
 
 if TYPE_CHECKING:
@@ -539,3 +540,6 @@ def click_clear_cache() -> None:
 
     with local_persistent_storage("od_normalization_mean") as cache:
         cache.pop(experiment)
+
+    # A running OD job forwards this to its auxiliary OD device, which may keep its own reference.
+    publish(f"pioreactor/{unit}/{experiment}/events/growth_rate_cache_cleared", b"", retain=False)

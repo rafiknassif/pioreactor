@@ -6,6 +6,7 @@ from os import environ
 from pathlib import Path
 from typing import Any
 from typing import cast
+from typing import Literal
 from typing import TYPE_CHECKING
 
 from msgspec import convert
@@ -161,7 +162,8 @@ class ODAuxiliaryConfig(Struct, forbid_unknown_fields=True):
 class ODHardwareConfig(Struct, forbid_unknown_fields=True):
     driver: str = "photodiodes"
     options: dict[str, Any] = {}
-    auxiliary: ODAuxiliaryConfig | None = None
+    # None: attach a registered device that detects itself; "none": attach nothing.
+    auxiliary: ODAuxiliaryConfig | Literal["none"] | None = None
 
 
 def get_od_hardware_config(
@@ -176,7 +178,7 @@ def get_od_hardware_config(
     result = convert(data, type=ODHardwareConfig)
     if not result.driver:
         raise exc.HardwareError("OD hardware requires a driver name in od.yaml")
-    if result.auxiliary is not None:
+    if isinstance(result.auxiliary, ODAuxiliaryConfig):
         if not result.auxiliary.driver:
             raise exc.HardwareError("The auxiliary OD device requires a driver name in od.yaml")
         if result.auxiliary.driver == "photodiodes":

@@ -243,3 +243,157 @@ def test_packaged_chart_descriptors_parse_with_auxiliary_overlays() -> None:
         "12_tvp_density.yaml",
     ):
         assert (upcoming / name).read_text() == (charts / name).read_text(), name
+
+
+def _message(payload: bytes) -> MagicMock:
+    message = MagicMock()
+    message.payload = payload
+    return message
+
+
+def _drain(job) -> None:
+    job._aux_hook_executor.submit(lambda: None).result(timeout=5)
+
+
+@pytest.fixture
+def detectable(devices: tuple[MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
+    from pioreactor import od_devices
+
+    _, aux = devices
+    detector = MagicMock(return_value=True)
+    register_od_device("test_aux", lambda options, logger: aux, auto_detect=detector)
+    monkeypatch.setattr(
+        hardware, "get_od_hardware_config", lambda *args: hardware.ODHardwareConfig(driver="test_primary")
+    )
+    yield detector
+    od_devices._detectors.pop("test_aux", None)
+
+
+def test_auxiliary_none_parses() -> None:
+    parsed = convert({"driver": "photodiodes", "auxiliary": "none"}, type=hardware.ODHardwareConfig)
+    assert parsed.auxiliary == "none"
+
+
+def test_detected_device_attaches_without_config(
+    devices: tuple[MagicMock, MagicMock], detectable: MagicMock
+) -> None:
+    _, aux = devices
+    with _start("aux_detected") as job:
+        assert job.auxiliary is not None and job.auxiliary.running
+        assert job.aux_source == "test_aux"
+    detectable.assert_called_once()
+
+
+def test_auxiliary_none_disables_detection(
+    devices: tuple[MagicMock, MagicMock], detectable: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, aux = devices
+    monkeypatch.setattr(
+        hardware,
+        "get_od_hardware_config",
+        lambda *args: hardware.ODHardwareConfig(driver="test_primary", auxiliary="none"),
+    )
+    with _start("aux_disabled") as job:
+        assert job.auxiliary is None
+    detectable.assert_not_called()
+    aux.start.assert_not_called()
+
+
+def test_absent_device_and_failing_detector_attach_nothing(
+    devices: tuple[MagicMock, MagicMock], detectable: MagicMock
+) -> None:
+    for behaviour in ({"return_value": False}, {"side_effect": OSError("no bus")}):
+        detectable.reset_mock(return_value=True, side_effect=True)
+        detectable.configure_mock(**behaviour)
+        with _start("aux_absent") as job:
+            assert job.auxiliary is None
+            assert job.record() is not None
+
+
+def test_manual_sampling_never_detects(devices: tuple[MagicMock, MagicMock], detectable: MagicMock) -> None:
+    with _start("aux_manual_detect", interval=None) as job:
+        assert job.auxiliary is None
+    detectable.assert_not_called()
+
+
+def test_auxiliary_receives_unit_and_experiment(devices: tuple[MagicMock, MagicMock]) -> None:
+    _, aux = devices
+    with _start("aux_context"):
+        aux.set_context.assert_called_once_with(get_unit_name(), "aux_context")
+
+
+def test_normalization_follows_growth_rate_state(devices: tuple[MagicMock, MagicMock]) -> None:
+    _, aux = devices
+    with _start("aux_growth") as job:
+        job._on_growth_rate_state(_message(b"ready"))
+        _drain(job)
+        aux.begin_normalization.assert_called_once()
+
+        # A restart of the device re-applies the growth session.
+        job.set_state(job.SLEEPING)
+        job.set_state(job.READY)
+        assert aux.begin_normalization.call_count == 2
+
+        job._on_growth_rate_state(_message(b"sleeping"))
+        _drain(job)
+        aux.end_normalization.assert_not_called()
+
+        job._on_growth_rate_state(_message(b"disconnected"))
+        job._on_growth_rate_state(_message(b"lost"))
+        _drain(job)
+        aux.end_normalization.assert_called_once()
+
+        job._on_growth_rate_cache_cleared(_message(b""))
+        _drain(job)
+        aux.clear_normalization.assert_called_once()
+
+
+def test_auxiliary_actions_run_once_and_report(devices: tuple[MagicMock, MagicMock]) -> None:
+    _, aux = devices
+    aux.actions.return_value = {"take_blank": "Take blank"}
+    aux.run_action.return_value = "blank stored"
+    with _start("aux_actions") as job:
+        assert job.aux_actions == {"take_blank": "Take blank"}
+
+        job._on_aux_action_command(_message(b"take_blank"))
+        _drain(job)
+        aux.run_action.assert_called_once_with("take_blank")
+        assert job.aux_action_result is not None
+        assert (job.aux_action_result["ok"], job.aux_action_result["message"]) == (True, "blank stored")
+
+        job._on_aux_action_command(_message(b"format_disk"))
+        _drain(job)
+        aux.run_action.assert_called_once()
+        assert job.aux_action_result["ok"] is False
+
+        aux.run_action.side_effect = RuntimeError("growth session active")
+        job._on_aux_action_command(_message(b"take_blank"))
+        _drain(job)
+        assert job.aux_action_result["ok"] is False
+        assert "growth session active" in job.aux_action_result["message"]
+
+
+def test_failing_hooks_never_stop_the_primary(devices: tuple[MagicMock, MagicMock]) -> None:
+    _, aux = devices
+    for hook in ("begin_normalization", "end_normalization", "clear_normalization", "actions"):
+        getattr(aux, hook).side_effect = OSError("bus error")
+    with _start("aux_hooks_fail") as job:
+        assert job.aux_actions == {}
+        job._on_growth_rate_state(_message(b"ready"))
+        job._on_growth_rate_state(_message(b"disconnected"))
+        job._on_growth_rate_cache_cleared(_message(b""))
+        _drain(job)
+        assert job.state == job.READY
+        assert job.record() is not None
+        assert job.auxiliary is not None and job.auxiliary.poll() is not None
+
+
+def test_partial_auxiliary_readings_publish_only_present_channels(
+    devices: tuple[MagicMock, MagicMock],
+) -> None:
+    _, aux = devices
+    aux.read.return_value = _readings({"1": 12.5})
+    with _start("aux_partial") as job:
+        assert job.auxiliary is not None and job.auxiliary.poll() is not None
+        assert job.aux_ods is not None and set(job.aux_ods.ods) == {"1"}
+        assert job.aux_od3 is None
