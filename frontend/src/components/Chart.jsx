@@ -154,9 +154,11 @@ export const thinSeriesData = (data, maxPoints) => {
 };
 
 // Only sensor-partitioned series carry a "-<angle>" suffix; unit names like `pio-1` keep theirs.
-// Overlay series share their unit's color and are told apart by line style.
-export const resolveUnitColor = (name, colorMap, isPartitionedBySensor) => {
-  const { base } = splitOverlayName(name);
+export const resolveUnitColor = (name, colorMap, isPartitionedBySensor, overlayColors = {}) => {
+  const { base, overlay } = splitOverlayName(name);
+  if (overlay && overlayColors[overlay]) {
+    return overlayColors[overlay];
+  }
   return colorMap?.[isPartitionedBySensor ? splitPartitionedName(base).base : base];
 };
 
@@ -264,8 +266,17 @@ function Chart(props) {
     [experimentStartTime]
   );
 
+  const overlayColors = useMemo(
+    () => Object.fromEntries(
+      overlaySpecs.filter((overlay) => overlay.color).map((overlay) => [overlay.label, overlay.color])
+    ),
+    [overlaySpecs]
+  );
+
   // An effect event, so a new color map identity doesn't refetch history or resubscribe.
-  const getUnitColor = useEffectEvent((name) => resolveUnitColor(name, unitsColorMap, isPartitionedBySensor));
+  const getUnitColor = useEffectEvent(
+    (name) => resolveUnitColor(name, unitsColorMap, isPartitionedBySensor, overlayColors)
+  );
 
   const getSensorStyle = useCallback((name) => {
     if (splitOverlayName(name).overlay) {

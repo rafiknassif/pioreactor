@@ -3,6 +3,7 @@ from typing import Any
 from typing import Callable
 from typing import Dict
 from typing import Iterable
+from typing import NamedTuple
 from typing import Tuple
 
 RouteEntry = Tuple[str, Dict[str, Any], Callable[..., Any]]
@@ -50,3 +51,30 @@ def registered_unit_api_routes() -> Iterable[RouteEntry]:
 
 def registered_mcp_tools() -> Iterable[tuple[Callable[..., Any], Dict[str, Any]]]:
     return tuple(_mcp_tools)
+
+
+class TimeSeriesSource(NamedTuple):
+    value_column: str
+    rounding_digits: int
+    partition_by_channel: bool
+    extra_columns: tuple[str, ...]
+
+
+_time_series_sources: dict[str, TimeSeriesSource] = {}
+
+
+def register_time_series_source(
+    table: str,
+    *,
+    value_column: str,
+    rounding_digits: int = 7,
+    partition_by_channel: bool = False,
+    extra_columns: Iterable[str] = (),
+) -> None:
+    _time_series_sources[table] = TimeSeriesSource(
+        value_column, rounding_digits, partition_by_channel, tuple(extra_columns)
+    )
+
+
+def registered_time_series_sources() -> dict[str, TimeSeriesSource]:
+    return dict(_time_series_sources)

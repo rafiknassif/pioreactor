@@ -732,13 +732,18 @@ class AutomationDescriptor(Struct, forbid_unknown_fields=True):
 
 
 class ChartOverlay(Struct, forbid_unknown_fields=True):
-    """Extra series drawn on a chart from another source, labelled per unit, e.g. `pio (TVP)`."""
+    """Extra series drawn on a chart from another source, labelled per unit, e.g. `pio (Probe)`."""
 
     label: str
     data_source: str  # SQL table with a time-series API route
     payload_key: str
     mqtt_topic: str | list[str] | None = None
     channels: list[t.Literal[1, 2, 3, 4]] | None = None
+    color: str | None = None
+
+
+class ChartOverlayDescriptor(ChartOverlay, kw_only=True, forbid_unknown_fields=True):
+    chart_key: str
 
 
 class ChartDescriptor(Struct, forbid_unknown_fields=True):

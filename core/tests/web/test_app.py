@@ -4704,12 +4704,31 @@ def test_backscatter_history_preserves_small_values_and_geometry(
 
 
 @pytest.mark.parametrize("unit_scoped", [False, True])
-def test_aux_od_history_filters_channels_and_names_signals(
+def test_registered_time_series_filters_channels_and_adds_extra_columns(
     client: FlaskClient, monkeypatch: MonkeyPatch, unit_scoped: bool
 ) -> None:
+    from pioreactor.web import plugin_registry
     from pioreactor.web.app import modify_app_db
 
     monkeypatch.setattr("pioreactor.web.api.current_utc_datetime", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    monkeypatch.setattr(plugin_registry, "_time_series_sources", {})
+    modify_app_db(
+        "CREATE TABLE IF NOT EXISTS aux_od_readings (experiment TEXT NOT NULL, pioreactor_unit TEXT NOT NULL, "
+        "timestamp TEXT NOT NULL, od_reading REAL NOT NULL, angle INTEGER NOT NULL, channel INTEGER NOT NULL, "
+        "calibrated INTEGER NOT NULL, source TEXT NOT NULL, signal TEXT NOT NULL)"
+    )
+    modify_app_db(
+        "CREATE INDEX IF NOT EXISTS aux_od_readings_ix "
+        "ON aux_od_readings (experiment, pioreactor_unit, channel, timestamp)"
+    )
+    prefix = "/api/workers/unit-a" if unit_scoped else "/api"
+    assert client.get(f"{prefix}/experiments/aux-history/time_series/aux_od_readings").status_code == 404
+    plugin_registry.register_time_series_source(
+        "aux_od_readings",
+        value_column="od_reading",
+        partition_by_channel=True,
+        extra_columns=("signal",),
+    )
     experiment = "aux-history"
     modify_app_db(
         "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
@@ -4730,7 +4749,6 @@ def test_aux_od_history_filters_channels_and_names_signals(
                 signal,
             ),
         )
-    prefix = "/api/workers/unit-a" if unit_scoped else "/api"
     base = f"{prefix}/experiments/{experiment}/time_series/aux_od_readings?lookback=20"
 
     everything = client.get(base).get_json()

@@ -86,6 +86,7 @@ from pioreactor.web.app import publish_to_log
 from pioreactor.web.app import query_app_db
 from pioreactor.web.app import query_temp_local_metadata_db
 from pioreactor.web.plugin_registry import registered_api_routes
+from pioreactor.web.plugin_registry import registered_time_series_sources
 from pioreactor.web.utils import abort_with
 from pioreactor.web.utils import abort_with_payload
 from pioreactor.web.utils import attach_cache_control
@@ -126,10 +127,8 @@ TimeSeriesDataSource = t.Literal[
     "od_readings",
     "od_readings_fused",
     "raw_od_readings",
-    "aux_od_readings",
 ]
 TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
-    "aux_od_readings": ("od_reading", 7, True),
     "growth_rates": ("rate", 5, False),
     "temperature_readings": ("temperature_c", 2, False),
     "od_readings_filtered": ("normalized_od_reading", 7, False),
@@ -174,7 +173,7 @@ def time_series_cutoff_timestamp(experiment: str, cutoff_timestamp: str) -> str:
 
 def query_time_series_from_database(
     experiment: str,
-    data_source: TimeSeriesDataSource,
+    data_source: str,
     lookback_hours: float,
     target_points: int,
     pioreactor_unit: str | None,
@@ -184,7 +183,18 @@ def query_time_series_from_database(
 
     `channels` restricts channel-partitioned sources to those channels.
     """
-    value_column, rounding_digits, partition_by_channel = TIME_SERIES_SOURCE_CONFIG[data_source]
+    extra_columns: tuple[str, ...] = ()
+    if data_source in TIME_SERIES_SOURCE_CONFIG:
+        value_column, rounding_digits, partition_by_channel = TIME_SERIES_SOURCE_CONFIG[
+            t.cast(TimeSeriesDataSource, data_source)
+        ]
+    else:
+        registered = registered_time_series_sources()[data_source]
+        data_source = validate_sqlite_identifier(data_source)
+        value_column = validate_sqlite_identifier(registered.value_column)
+        rounding_digits = registered.rounding_digits
+        partition_by_channel = registered.partition_by_channel
+        extra_columns = tuple(validate_sqlite_identifier(c) for c in registered.extra_columns)
     index = f"{data_source}_ix"
     end = current_utc_datetime()
     end_timestamp = to_iso_format(end)
@@ -232,11 +242,8 @@ def query_time_series_from_database(
 
     # Geometry comes from the observation, never the unit's current configuration.
     geometry_column = ", t.angle" if partition_by_channel else ""
-    if data_source == "aux_od_readings":
-        # Auxiliary outputs can share an angle, so charts label them by signal name.
-        geometry_column += ", t.signal"
+    geometry_column += "".join(f", t.{column}" for column in extra_columns)
 
-    # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
         channel_filter = "AND channel=?" if partition_by_channel else ""
         channel_args: tuple[t.Any, ...] = (channel,) if partition_by_channel else ()
@@ -1906,20 +1913,21 @@ def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
     return time_series_response(raw_od_readings)
 
 
-@api_bp.route("/experiments/<experiment>/time_series/aux_od_readings", methods=["GET"])
-def get_aux_od_readings(experiment: str) -> ResponseReturnValue:
-    """Gets auxiliary OD device readings for all units"""
+@api_bp.route("/experiments/<experiment>/time_series/<data_source>", methods=["GET"])
+def get_registered_time_series(experiment: str, data_source: str) -> ResponseReturnValue:
+    if data_source not in registered_time_series_sources():
+        abort_with(404, f"Unknown time series `{data_source}`")
     lookback, target_points = parse_time_series_query_parameters()
-
-    aux_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="aux_od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-        channels=parse_time_series_channels_parameter(),
+    return time_series_response(
+        query_time_series_from_database(
+            experiment,
+            data_source=data_source,
+            lookback_hours=lookback,
+            target_points=target_points,
+            pioreactor_unit=None,
+            channels=parse_time_series_channels_parameter(),
+        )
     )
-    return time_series_response(aux_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])
@@ -2072,21 +2080,25 @@ def get_od_raw_readings_per_unit(pioreactor_unit: str, experiment: str) -> Respo
 
 
 @api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/aux_od_readings",
+    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/<data_source>",
     methods=["GET"],
 )
-def get_aux_od_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
+def get_registered_time_series_per_unit(
+    pioreactor_unit: str, experiment: str, data_source: str
+) -> ResponseReturnValue:
+    if data_source not in registered_time_series_sources():
+        abort_with(404, f"Unknown time series `{data_source}`")
     lookback, target_points = parse_time_series_query_parameters()
-
-    aux_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="aux_od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-        channels=parse_time_series_channels_parameter(),
+    return time_series_response(
+        query_time_series_from_database(
+            experiment,
+            data_source=data_source,
+            lookback_hours=lookback,
+            target_points=target_points,
+            pioreactor_unit=pioreactor_unit,
+            channels=parse_time_series_channels_parameter(),
+        )
     )
-    return time_series_response(aux_od_readings)
 
 
 @api_bp.route(
@@ -3305,6 +3317,26 @@ def load_chart_descriptors() -> list[structs.ChartDescriptor]:
             descriptors[descriptor.chart_key] = descriptor
         except (ValidationError, DecodeError, OSError) as e:
             publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_chart_descriptors")
+
+    overlay_files = sorted((get_dot_pioreactor_path() / "ui" / "chart_overlays").glob("*.y*ml")) + sorted(
+        (get_dot_pioreactor_path() / "plugins" / "ui" / "chart_overlays").glob("*.y*ml")
+    )
+    for file in overlay_files:
+        try:
+            overlay_descriptor = yaml_decode(file.read_bytes(), type=structs.ChartOverlayDescriptor)
+        except (ValidationError, DecodeError, OSError) as e:
+            publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_chart_descriptors")
+            continue
+        target = descriptors.get(overlay_descriptor.chart_key)
+        if target is None:
+            continue
+        overlay = structs.ChartOverlay(
+            **{field: getattr(overlay_descriptor, field) for field in structs.ChartOverlay.__struct_fields__}
+        )
+        target.overlays = [
+            *(existing for existing in target.overlays if existing.label != overlay.label),
+            overlay,
+        ]
 
     return list(descriptors.values())
 

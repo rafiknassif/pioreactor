@@ -207,22 +207,6 @@ def parse_od(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
     }
 
 
-def parse_aux_od(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
-    metadata = produce_metadata(topic)
-    od_reading = msgspec_loads(payload, type=structs.AuxODReading)
-    return {
-        "experiment": metadata.experiment,
-        "pioreactor_unit": metadata.pioreactor_unit,
-        "timestamp": od_reading.timestamp,
-        "od_reading": od_reading.od,
-        "angle": int(od_reading.angle),
-        "channel": int(od_reading.channel),
-        "calibrated": od_reading.calibrated,
-        "source": od_reading.source,
-        "signal": od_reading.signal,
-    }
-
-
 def parse_od_fused(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
     metadata = produce_metadata(topic)
     od_reading = msgspec_loads(payload, type=structs.ODFused)
@@ -453,16 +437,6 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
                 ],
                 parse_raw_od,
                 "raw_od_readings",
-            ),
-            TopicToParserToTable(
-                [
-                    "pioreactor/+/+/od_reading/aux_od1",
-                    "pioreactor/+/+/od_reading/aux_od2",
-                    "pioreactor/+/+/od_reading/aux_od3",
-                    "pioreactor/+/+/od_reading/aux_od4",
-                ],
-                parse_aux_od,
-                "aux_od_readings",
             ),
             TopicToParserToTable("pioreactor/+/+/events/dosing", parse_dosing_events, "dosing_events"),
             TopicToParserToTable(

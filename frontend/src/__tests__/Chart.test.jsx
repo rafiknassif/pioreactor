@@ -353,6 +353,13 @@ test("numbered unit names keep their own color on non-sensor charts", () => {
   expect(resolveUnitColor("unit-1", { "unit-1": "#333333" }, false)).toBe("#333333");
 });
 
+test("overlay series take the overlay color when the chart gives one", () => {
+  const colorMap = { "unit-1": "#111111" };
+  expect(resolveUnitColor("unit-1::Probe", colorMap, false, { Probe: "#D17703" })).toBe("#D17703");
+  expect(resolveUnitColor("unit-1::Probe", colorMap, false)).toBe("#111111");
+  expect(resolveUnitColor("unit-1", colorMap, false, { Probe: "#D17703" })).toBe("#111111");
+});
+
 test("sensor-partitioned series strip only the sensor suffix", () => {
   const colorMap = { "unit-1": "#111111", "unit-2": "#222222" };
   expect(resolveUnitColor("unit-1-90", colorMap, true)).toBe("#111111");
@@ -413,7 +420,7 @@ test("auxiliary signals sharing an angle stay separate and request only their ch
   jest.useFakeTimers();
   act(() => callback("pioreactor/unit1/exp1/od_reading/aux_od2", JSON.stringify({
     calibrated: 0, od: 0.97, angle: "180", signal: "filtered_reflectance",
-    source: "turbidvision", timestamp: "2026-09-01T01:00:05Z",
+    source: "probe", timestamp: "2026-09-01T01:00:05Z",
   }), { retain: false }));
   act(() => jest.advanceTimersByTime(5000));
   jest.useRealTimers();
@@ -432,12 +439,12 @@ test("draws an overlay source beside each unit's own series, from history and li
     chartKey: "normalized_optical_density", dataSource: "od_readings_filtered",
     topic: "growth_rate_calculating/od_filtered", payloadKey: "od_filtered",
     overlays: [{
-      label: "TVP", data_source: "aux_od_readings", channels: [2],
+      label: "Probe", data_source: "aux_od_readings", channels: [2],
       mqtt_topic: "od_reading/aux_od2", payload_key: "od",
     }],
   }, (url) => (url.includes("aux_od_readings") ? overlayHistory : unitHistory));
   await waitFor(() => expect(subscribeToTopic).toHaveBeenCalled());
-  await waitFor(() => expect(screen.getByText("unit1 (TVP)")).toBeTruthy());
+  await waitFor(() => expect(screen.getByText("unit1 (Probe)")).toBeTruthy());
   expect(screen.getAllByText("unit1").length).toBeGreaterThan(0);
   const overlayUrl = global.fetch.mock.calls.map(([url]) => url).find((url) => url.includes("aux_od_readings"));
   expect(overlayUrl).toContain("channels=2");
@@ -447,12 +454,12 @@ test("draws an overlay source beside each unit's own series, from history and li
   const callback = subscribeToTopic.mock.calls.at(-1)[1];
   jest.useFakeTimers();
   act(() => callback("pioreactor/unit2/exp1/od_reading/aux_od2", JSON.stringify({
-    od: 0.95, channel: "2", angle: "180", calibrated: 0, source: "turbidvision",
+    od: 0.95, channel: "2", angle: "180", calibrated: 0, source: "probe",
     signal: "normalized_reflectance", timestamp: "2026-09-01T01:00:05Z",
   }), { retain: false }));
   act(() => jest.advanceTimersByTime(5000));
   jest.useRealTimers();
-  await waitFor(() => expect(screen.getByText("unit2 (TVP)")).toBeTruthy());
+  await waitFor(() => expect(screen.getByText("unit2 (Probe)")).toBeTruthy());
 });
 
 
