@@ -4,12 +4,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from msgspec import convert
-from msgspec.json import decode
-from msgspec.json import encode
 from pioreactor import exc
 from pioreactor import hardware
-from pioreactor import structs
-from pioreactor.background_jobs.leader.mqtt_to_db_streaming import parse_aux_od
 from pioreactor.background_jobs.od_reading import start_od_reading
 from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 from pioreactor.config import config
@@ -68,10 +64,10 @@ def test_auxiliary_config_rejects_photodiodes_and_duplicate_driver(monkeypatch: 
 
 def test_auxiliary_config_parses_and_defaults_to_none() -> None:
     parsed = convert(
-        {"driver": "photodiodes", "auxiliary": {"driver": "turbidvision", "options": {"signals": ["a"]}}},
+        {"driver": "photodiodes", "auxiliary": {"driver": "probe", "options": {"signals": ["a"]}}},
         type=hardware.ODHardwareConfig,
     )
-    assert parsed.auxiliary == hardware.ODAuxiliaryConfig(driver="turbidvision", options={"signals": ["a"]})
+    assert parsed.auxiliary == hardware.ODAuxiliaryConfig(driver="probe", options={"signals": ["a"]})
     assert convert({"driver": "photodiodes"}, type=hardware.ODHardwareConfig).auxiliary is None
 
 
@@ -200,49 +196,45 @@ def test_protocol_entry_points_never_attach_auxiliary(
     aux.start.assert_not_called()
 
 
-def test_parse_aux_od_round_trip() -> None:
-    reading = structs.AuxODReading(
-        timestamp=current_utc_datetime(),
-        od=12.5,
-        channel="1",
-        angle="180",
-        calibrated=0,
-        source="turbidvision",
-        signal="measured_reflectance",
+def test_chart_overlay_files_extend_existing_charts(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.web import api
+
+    charts = tmp_path / "ui" / "charts"
+    overlays = tmp_path / "plugins" / "ui" / "chart_overlays"
+    charts.mkdir(parents=True)
+    overlays.mkdir(parents=True)
+    (charts / "04_normalized_od.yaml").write_text(
+        "chart_key: normalized_od\n"
+        "data_source: od_readings_filtered\n"
+        "title: Normalized OD\n"
+        "source: app\n"
+        "payload_key: od_filtered\n"
+        "y_axis_label: Current OD / initial OD\n"
     )
-    row = parse_aux_od("pioreactor/unit1/exp1/od_reading/aux_od1", encode(reading))
-    assert row["experiment"] == "exp1"
-    assert row["pioreactor_unit"] == "unit1"
-    assert (row["od_reading"], row["angle"], row["channel"], row["calibrated"]) == (12.5, 180, 1, 0)
-    assert (row["source"], row["signal"]) == ("turbidvision", "measured_reflectance")
-    assert decode(encode(reading), type=structs.ODReading).od == 12.5
+    (overlays / "probe_normalized_od.yaml").write_text(
+        "chart_key: normalized_od\n"
+        "label: Probe\n"
+        "color: '#D17703'\n"
+        "data_source: probe_readings\n"
+        "channels: [2]\n"
+        "mqtt_topic: od_reading/aux_od2\n"
+        "payload_key: od\n"
+    )
+    (overlays / "orphan.yaml").write_text(
+        "chart_key: missing_chart\nlabel: Probe\ndata_source: probe_readings\npayload_key: od\n"
+    )
+    monkeypatch.setattr(api, "get_dot_pioreactor_path", lambda: tmp_path)
 
+    descriptors = {d.chart_key: d for d in api.load_chart_descriptors()}
 
-def test_packaged_chart_descriptors_parse_with_auxiliary_overlays() -> None:
-    from pathlib import Path
-
-    from msgspec.yaml import decode as yaml_decode
-
-    root = Path(__file__).resolve().parents[2]
-    charts = root / "packaging/shared-assets/pioreactor/ui/charts"
-    upcoming = root / "core/update_scripts/upcoming"
-    descriptors = {
-        path.name: yaml_decode(path.read_bytes(), type=structs.ChartDescriptor)
-        for path in sorted(charts.glob("*.yaml"))
-    }
-    normalized = descriptors["04_normalized_od.yaml"].overlays
-    growth = descriptors["01_implied_growth_rate.yaml"].overlays
-    assert [(o.label, o.data_source, o.channels) for o in normalized] == [("TVP", "aux_od_readings", [2])]
-    assert [(o.label, o.data_source, o.channels) for o in growth] == [("TVP", "aux_od_readings", [3])]
-    assert descriptors["11_tvp_optical_density.yaml"].title == "TVP Optical Density"
-    # The update ships the same descriptors it installs.
-    for name in (
-        "01_implied_growth_rate.yaml",
-        "04_normalized_od.yaml",
-        "11_tvp_optical_density.yaml",
-        "12_tvp_density.yaml",
-    ):
-        assert (upcoming / name).read_text() == (charts / name).read_text(), name
+    assert list(descriptors) == ["normalized_od"]
+    (overlay,) = descriptors["normalized_od"].overlays
+    assert (overlay.label, overlay.data_source, overlay.channels, overlay.color) == (
+        "Probe",
+        "probe_readings",
+        [2],
+        "#D17703",
+    )
 
 
 def _message(payload: bytes) -> MagicMock:
@@ -348,37 +340,32 @@ def test_normalization_follows_growth_rate_state(devices: tuple[MagicMock, Magic
         aux.clear_normalization.assert_called_once()
 
 
-def test_auxiliary_actions_run_once_and_report(devices: tuple[MagicMock, MagicMock]) -> None:
+def test_od_blank_hook_takes_and_clears_the_auxiliary_blank(devices: tuple[MagicMock, MagicMock]) -> None:
+    from pioreactor.od_devices import blank_auxiliary_od_device
+
     _, aux = devices
-    aux.actions.return_value = {"take_blank": "Take blank"}
-    aux.run_action.return_value = "blank stored"
-    with _start("aux_actions") as job:
-        assert job.aux_actions == {"take_blank": "Take blank"}
+    logger = MagicMock()
+    blank_auxiliary_od_device("unit1", "exp1", logger)
+    aux.set_context.assert_called_with("unit1", "exp1")
+    aux.take_blank.assert_called_once()
+    aux.clear_blank.assert_not_called()
+    assert aux.start.call_count == 1 and aux.close.call_count == 1
 
-        job._on_aux_action_command(_message(b"take_blank"))
-        _drain(job)
-        aux.run_action.assert_called_once_with("take_blank")
-        assert job.aux_action_result is not None
-        assert (job.aux_action_result["ok"], job.aux_action_result["message"]) == (True, "blank stored")
+    blank_auxiliary_od_device("unit1", "exp1", logger, clear=True)
+    aux.clear_blank.assert_called_once()
+    assert aux.close.call_count == 2
 
-        job._on_aux_action_command(_message(b"format_disk"))
-        _drain(job)
-        aux.run_action.assert_called_once()
-        assert job.aux_action_result["ok"] is False
-
-        aux.run_action.side_effect = RuntimeError("growth session active")
-        job._on_aux_action_command(_message(b"take_blank"))
-        _drain(job)
-        assert job.aux_action_result["ok"] is False
-        assert "growth session active" in job.aux_action_result["message"]
+    aux.take_blank.side_effect = RuntimeError("reference exists")
+    blank_auxiliary_od_device("unit1", "exp1", logger)
+    assert aux.close.call_count == 3
+    assert "reference exists" in logger.error.call_args.args[0]
 
 
 def test_failing_hooks_never_stop_the_primary(devices: tuple[MagicMock, MagicMock]) -> None:
     _, aux = devices
-    for hook in ("begin_normalization", "end_normalization", "clear_normalization", "actions"):
+    for hook in ("begin_normalization", "end_normalization", "clear_normalization"):
         getattr(aux, hook).side_effect = OSError("bus error")
     with _start("aux_hooks_fail") as job:
-        assert job.aux_actions == {}
         job._on_growth_rate_state(_message(b"ready"))
         job._on_growth_rate_state(_message(b"disconnected"))
         job._on_growth_rate_cache_cleared(_message(b""))

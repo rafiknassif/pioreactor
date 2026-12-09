@@ -13,6 +13,7 @@ from pioreactor import types as pt
 from pioreactor import whoami
 from pioreactor.config import config
 from pioreactor.logging import create_logger
+from pioreactor.od_devices import blank_auxiliary_od_device
 from pioreactor.pubsub import prune_retained_messages
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_persistent_storage
@@ -103,6 +104,8 @@ def delete_od_blank(unit: pt.Unit | None = None, experiment: pt.Experiment | Non
     unit = unit or whoami.get_unit_name()
     experiment = experiment or whoami.get_assigned_experiment_name(unit)
 
+    logger = create_logger(action_name, unit=unit, experiment=experiment)
+    blank_auxiliary_od_device(unit, experiment, logger, clear=True)
     with local_persistent_storage(action_name) as cache:
         if experiment not in cache:
             return
@@ -190,6 +193,7 @@ def od_blank(
         )
 
         logger.info("Finished computing blank ODs.")
+        blank_auxiliary_od_device(unit, experiment, logger)
         prune_retained_messages(f"pioreactor/{unit}/{testing_experiment}/#")
 
     return means

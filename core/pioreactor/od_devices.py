@@ -26,6 +26,7 @@ from typing import Protocol
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import types as pt
+from pioreactor import hardware
 from pioreactor.hardware import ODHardwareConfig
 from pioreactor.logging import CustomLogger
 
@@ -59,8 +60,8 @@ class AuxiliaryODHooks(Protocol):
 
     `set_context` is called before the first start(). The normalization hooks follow
     the unit's growth-rate job: begin when it is ready, end when it stops, clear when its
-    cache for the experiment is cleared. `actions` maps action names to labels, and
-    `run_action` performs one, returning a short message.
+    cache for the experiment is cleared. `take_blank` and `clear_blank` run from
+    `od_blank` with OD reading stopped, between start() and close().
     """
 
     def set_context(self, unit: str, experiment: str) -> None: ...
@@ -71,9 +72,9 @@ class AuxiliaryODHooks(Protocol):
 
     def clear_normalization(self) -> None: ...
 
-    def actions(self) -> Mapping[str, str]: ...
+    def take_blank(self) -> str | None: ...
 
-    def run_action(self, name: str) -> str | None: ...
+    def clear_blank(self) -> str | None: ...
 
 
 type DeviceFactory = Callable[[dict[str, Any], CustomLogger], ODDevice]
@@ -99,17 +100,23 @@ def register_od_device(name: str, factory: DeviceFactory, auto_detect: DeviceDet
         _detectors[name] = auto_detect
 
 
-def detect_auxiliary_od_device(primary_driver: str, logger: CustomLogger) -> str | None:
-    """The first registered driver, other than the primary, whose device reports itself present."""
+def _auxiliary_detectors(primary_driver: str) -> dict[str, DeviceDetector]:
     global _plugins_scanned
     if not _detectors and not _plugins_scanned:
         from pioreactor.plugin_management import get_plugins
 
         get_plugins()
         _plugins_scanned = True
-    for name, detector in list(_detectors.items()):
-        if name in (primary_driver, PHOTODIODE_DRIVER):
-            continue
+    return {
+        name: detector
+        for name, detector in _detectors.items()
+        if name not in (primary_driver, PHOTODIODE_DRIVER)
+    }
+
+
+def detect_auxiliary_od_device(primary_driver: str, logger: CustomLogger) -> str | None:
+    """The first registered driver, other than the primary, whose device reports itself present."""
+    for name, detector in _auxiliary_detectors(primary_driver).items():
         try:
             if detector({}, logger):
                 return name
@@ -146,3 +153,56 @@ def create_od_device(config: ODHardwareConfig, logger: CustomLogger) -> ODDevice
             f"OD driver {config.driver!r} is not installed. Install its plugin or correct od.yaml."
         ) from None
     return factory(config.options, logger)
+
+
+def blank_auxiliary_od_device(
+    unit: str, experiment: str, logger: CustomLogger, *, clear: bool = False
+) -> None:
+    from pioreactor.utils import is_pio_job_running
+
+    od_hardware = hardware.get_od_hardware_config()
+    auxiliary = od_hardware.auxiliary
+    options: dict[str, Any] = {}
+    if isinstance(auxiliary, hardware.ODAuxiliaryConfig) or (
+        auxiliary is None and _auxiliary_detectors(od_hardware.driver)
+    ):
+        if is_pio_job_running("od_reading"):
+            action = "cleared" if clear else "taken"
+            logger.warning(
+                f"The auxiliary OD device's blank was not {action}: OD reading is running and holds the "
+                "device. Stop OD reading, then repeat."
+            )
+            return
+    if isinstance(auxiliary, hardware.ODAuxiliaryConfig):
+        driver, options = auxiliary.driver, auxiliary.options
+    elif auxiliary is None:
+        detected = detect_auxiliary_od_device(od_hardware.driver, logger)
+        if detected is None:
+            return
+        driver = detected
+    else:
+        return
+    hook = "clear_blank" if clear else "take_blank"
+    try:
+        device = create_od_device(ODHardwareConfig(driver=driver, options=options), logger)
+    except Exception as error:
+        logger.error(f"Unable to open auxiliary OD device `{driver}` for its blank: {error}")
+        return
+    if not callable(getattr(device, hook, None)):
+        return
+    try:
+        set_context = getattr(device, "set_context", None)
+        if callable(set_context):
+            set_context(unit, experiment)
+        device.start()
+        detail = getattr(device, hook)()
+        done = "cleared its blank" if clear else "took its blank"
+        logger.info(f"Auxiliary OD device `{driver}` {done}. {detail or ''}".strip())
+    except Exception as error:
+        action = "clear" if clear else "take"
+        logger.error(f"Auxiliary OD device `{driver}` could not {action} its blank: {error}")
+    finally:
+        try:
+            device.close()
+        except Exception as error:
+            logger.debug(f"Auxiliary OD device `{driver}` failed to close: {error}")
